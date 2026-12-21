@@ -1,0 +1,159 @@
+name: Build Windows installer and release
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build-windows.yml'
+  workflow_dispatch:
+    inputs:
+      build_mode:
+        description: Preview without activation, or official activation-enabled build
+        type: choice
+        options: [preview, activation]
+        default: preview
+      activation_url:
+        description: HTTPS base URL for already deployed activation server (activation mode only)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: imran-idm-windows-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: always
+      BUILD_MODE: ${{ inputs.build_mode || 'preview' }}
+      ACTIVATION_URL: ${{ inputs.activation_url || '' }}
+    steps:
+      - name: Checkout the IMRAN IDM build files
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: kit
+          persist-credentials: false
+      - name: Checkout exact upstream GPL source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: anefzaoui/misterdownloadmanager
+          ref: 1783656c2da093d0f402bed3969c61a1152c1b0f
+          path: source
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - name: Apply source branding and colors
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Expand-Archive kit/branding/assets.zip kit/branding/assets -Force
+          python kit/branding/apply_branding.py source --dry-run
+          if ($LASTEXITCODE) { throw 'Branding preflight failed' }
+          python kit/branding/apply_branding.py source
+          if ($LASTEXITCODE) { throw 'Branding failed' }
+          if ($env:BUILD_MODE -eq 'activation') {
+            $uri = $null
+            if (-not [Uri]::TryCreate($env:ACTIVATION_URL, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Fragment -or $uri.Query) { throw 'A real HTTPS activation base URL is required' }
+            python kit/desktop/apply_activation.py source --dry-run
+            if ($LASTEXITCODE) { throw 'Activation preflight failed' }
+            python kit/desktop/apply_activation.py source
+            if ($LASTEXITCODE) { throw 'Activation patch failed' }
+            "IMRAN_ACTIVATION_URL=$($env:ACTIVATION_URL)" >> $env:GITHUB_ENV
+          }
+          @"
+          # IMRAN IDM Windows build
+          Source: Mister Download Manager v0.6.1, commit 1783656c2da093d0f402bed3969c61a1152c1b0f.
+          Build mode: $($env:BUILD_MODE).
+          Activation base URL (if applicable): $($env:ACTIVATION_URL).
+          Build x64 on Windows using the upstream tools/installer/build.ps1 -Arch x64 -SignCommand '' after installing Rust, NASM, Python, CMake, LLVM and Inno Setup 6.
+          This archive contains the modified GPL source. See LICENSE, ATTRIBUTION.md and IMRAN-BRANDING-NOTICE.md.
+          The official IMRAN IDM build files are in the private project repository of the distributor.
+          "@ | Set-Content -Encoding utf8 source/IMRAN-BUILD.md
+          git -C source add -A
+          git -C source -c user.name='IMRAN IDM build' -c user.email='build@users.noreply.github.com' commit -m 'Apply IMRAN IDM branding and selected activation configuration'
+          if ($LASTEXITCODE) { throw 'Could not snapshot modified source' }
+      - name: Install Rust toolchain and target
+        working-directory: source
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup target add x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { throw 'Rust target installation failed' }
+          rustc --version
+      - name: Install NASM (upstream pinned installer)
+        uses: ./source/.github/actions/nasm
+      - name: Install Inno Setup if missing
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
+          }
+      - name: Build Windows x64 installer
+        shell: pwsh
+        working-directory: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          ./tools/installer/build.ps1 -Arch x64 -SignCommand ''
+          if ($LASTEXITCODE) { throw 'Windows packaging failed' }
+          if (-not (Test-Path target/dist/IMRAN-IDM-0.6.1-setup.exe)) { throw 'No installer produced' }
+          if ((Get-Item target/dist/IMRAN-IDM-0.6.1-setup.exe).Length -lt 1000000) { throw 'Installer unexpectedly small' }
+      - name: Collect EXE, corresponding source and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force release-assets | Out-Null
+          Copy-Item source/target/dist/IMRAN-IDM-0.6.1-setup.exe release-assets/
+          git -C source archive --format=zip --prefix=IMRAN-IDM-0.6.1/ -o "$env:GITHUB_WORKSPACE/release-assets/IMRAN-IDM-0.6.1-modified-source.zip" HEAD
+          if ($LASTEXITCODE) { throw 'Source archive failed' }
+          Get-ChildItem release-assets -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name } | Set-Content -Encoding ascii release-assets/SHA256SUMS.txt
+          Get-ChildItem release-assets -File | Format-Table Name,Length
+      - name: Upload Windows build artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: imran-idm-windows-x64
+          path: release-assets/*
+          if-no-files-found: error
+          retention-days: 14
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      BUILD_MODE: ${{ inputs.build_mode || 'preview' }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: imran-idm-windows-x64
+          path: release-assets
+      - name: Publish private GitHub pre-release with compiled installer and source
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+          TAG="v0.6.1-imran-${BUILD_MODE}.${GITHUB_RUN_NUMBER}"
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo 'Release already exists; not overwriting.'; exit 1
+          fi
+          cat > RELEASE-NOTES.md <<NOTES
+          IMRAN IDM 0.6.1 — full Windows x64 build ($BUILD_MODE mode).
+
+          This is an unsigned pre-release, not a fully tested or production-ready installer. Preview mode has no activation requirement because the activation service is not live. Activation mode includes the prepared activation hooks and requires the configured HTTPS server.
+
+          The EXE was compiled using the original GPL-3.0-or-later source and packaging tools with IMRAN IDM branding and colors. The corresponding modified source and SHA-256 checksums are attached. Original project: https://github.com/anefzaoui/misterdownloadmanager . Bundled FFmpeg source/build information: https://github.com/anefzaoui/mdm-ffmpeg/releases/tag/9.1-20261207 .
+          NOTES
+          gh release create "$TAG" IMRAN-IDM-0.6.1-setup.exe IMRAN-IDM-0.6.1-modified-source.zip SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "IMRAN IDM 0.6.1 — Windows $BUILD_MODE ($GITHUB_RUN_NUMBER)" --notes-file RELEASE-NOTES.md --prerelease
