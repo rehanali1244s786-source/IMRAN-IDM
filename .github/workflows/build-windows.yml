@@ -50,8 +50,6 @@ jobs:
           $uri = $null
           if (-not [Uri]::TryCreate($env:ACTIVATION_URL, [UriKind]::Absolute, [ref]$uri) -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Fragment -or $uri.Query -or $uri.AbsolutePath -ne '/') { throw 'A live HTTPS activation service origin is required' }
           $base = $env:ACTIVATION_URL.TrimEnd('/')
-          $health = Invoke-RestMethod -Uri "$base/health" -TimeoutSec 30
-          if ($health.status -ne 'ok' -or $health.service -ne 'IMRAN-IDM-activation') { throw 'Activation service is not healthy' }
           python kit/desktop/apply_activation.py source --dry-run
           if ($LASTEXITCODE) { throw 'Activation preflight failed' }
           python kit/desktop/apply_activation.py source
@@ -125,6 +123,15 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
+      - name: Check activation service before publishing
+        shell: pwsh
+        env:
+          ACTIVATION_URL: ${{ inputs.activation_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $base = $env:ACTIVATION_URL.TrimEnd('/')
+          $health = Invoke-RestMethod -Uri "$base/health" -TimeoutSec 30
+          if ($health.status -ne 'ok' -or $health.service -ne 'IMRAN-IDM-activation') { throw 'Activation service is not healthy' }
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
           name: imran-idm-windows-x64
